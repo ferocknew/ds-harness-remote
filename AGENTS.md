@@ -13,7 +13,7 @@
 
 ## 范围与构建陷阱
 
-- 自部署 Server（`apps/server`）**每个实例仅支持一个 Web 登录账号**，支持[多设备扫码配对](docs/device-pairing-v1.md)。Host 与 Client 至少一端须已登记在部署者配置的 `DSH_SERVER_ACCOUNT` 下且未被撤销。禁止创建独立的 `device_only` 账号或接管其他账号的设备。每次配对仅授权本次确认的 Host 与 Client。
+- 自部署 Server（`apps/server`）支持部署者预置的多个 Web 登录账号（原单账号 `DSH_SERVER_ACCOUNT`/`DSH_SERVER_PASSWORD` 继续可用，设置 `DSH_SERVER_ACCOUNTS_FILE` 切换为多账号文件），支持[多设备扫码配对](docs/device-pairing-v1.md)。设备按账号归属隔离。Host 与 Client 至少一端须已登记且未被撤销，两端已有不同所有者时配对拒绝。禁止创建独立的 `device_only` 账号或接管其他账号的设备。每次配对仅授权本次确认的 Host 与 Client。部署与迁移见[多账号方案](docs/requirements/20261222/server_multi_account.md)。
 - 禁实现 Remote Web 会话 UI 与 Admin。[docs/server.md](docs/server.md) 仅作完整站点设计。
 - 不硬编码版本或构建号，以各包 manifest 与 lockfile 为准。
 - `pnpm --filter` 对 `packages/plugin`、`packages/tui`、`packages/tui-plugin` 须用路径（与根包或彼此重名）。

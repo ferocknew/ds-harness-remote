@@ -67,9 +67,42 @@ const stateSchema = z.object({
   memberships: z.record(z.string(), savedMembershipSchema).optional(),
   tokens: z.record(z.string(), tokenSchema),
 })
+const savedDeviceV3Schema = savedDeviceSchema.extend({
+  ownerAccount: z.string().min(1).max(320),
+  accountKind: z.enum(['standard', 'device_only']),
+})
+const stateV3Schema = z.object({
+  version: z.literal(3),
+  accounts: z.record(z.string().min(1).max(320), z.object({ passwordVersion: z.string().min(1) })),
+  membershipOwnerOverrides: z.record(z.string().min(1).max(320), z.string().min(1)).optional(),
+  devices: z.record(z.string(), savedDeviceV3Schema),
+  memberships: z.record(z.string(), savedMembershipSchema).optional(),
+  tokens: z.record(z.string(), tokenSchema),
+  pairings: z.record(z.string().uuid(), z.string()).optional(),
+})
+type LegacyState = z.infer<typeof stateSchema>
+type MultiState = z.infer<typeof stateV3Schema>
+type StoreState = {
+  version: 2 | 3
+  account: string
+  salt: string
+  verifier: string
+  accounts?: MultiState['accounts']
+  membershipOwnerOverrides?: MultiState['membershipOwnerOverrides']
+  pairings?: Record<string, string>
+  devices: Record<string, SavedDevice>
+  memberships?: Record<string, SavedMembership>
+  tokens: Record<string, SavedToken>
+}
 export type SavedDevice = z.infer<typeof savedDeviceSchema>
 export type SavedMembership = z.infer<typeof savedMembershipSchema>
 type SavedToken = z.infer<typeof tokenSchema>
+
+export interface MultiAccountStoreOptions {
+  accounts: ReadonlyMap<string, { email: string; passwordVersion: string }>
+  pairingKey: Buffer
+  legacyAccountId?: string
+}
 type SaveSnapshot = {
   pairings?: Record<string, string>
   devices?: Record<string, SavedDevice>
@@ -114,9 +147,34 @@ function successor(token: string, nonce: string, deviceId: string) {
   return { accessToken: derive('access'), refreshToken: derive('refresh') }
 }
 
+function normalizeAccountName(value: string): string {
+  return value.trim().toLowerCase()
+}
+
+function runtimeMultiState(state: MultiState): StoreState {
+  return {
+    version: 3,
+    account: '',
+    salt: '',
+    verifier: '',
+    accounts: { ...state.accounts },
+    ...(state.membershipOwnerOverrides === undefined
+      ? {}
+      : { membershipOwnerOverrides: { ...state.membershipOwnerOverrides } }),
+    devices: state.devices,
+    ...(state.memberships === undefined ? {} : { memberships: state.memberships }),
+    tokens: state.tokens,
+    ...(state.pairings === undefined ? {} : { pairings: state.pairings }),
+  }
+}
+
 /** Single-process store. Pairing recovery records are sealed separately from token digests. */
 export class Store {
-  private state: z.infer<typeof stateSchema>
+  private state: StoreState
+  private readonly file: string
+  readonly account: string
+  private readonly multi: boolean
+  private readonly multiAccounts: ReadonlyMap<string, { email: string; passwordVersion: string }> | undefined
   private readonly pairingKey: Buffer
   private writeQueue: Promise<void> = Promise.resolve()
   private touchTimer: ReturnType<typeof setTimeout> | undefined
@@ -127,30 +185,235 @@ export class Store {
     const { errorName, errorCode } = redactPersistError(error)
     console.error('Store background save failed:', errorCode ? `${errorName} (${errorCode})` : errorName)
   }
-  constructor(private readonly file: string, readonly account: string, password: string, pairingEnabled = true) {
-    const previous = existsSync(file) ? stateSchema.parse(JSON.parse(readFileSync(file, 'utf8'))) : undefined
-    const salt = previous?.salt ?? secret()
-    const verifier = scryptSync(password, salt, 32).toString('hex')
-    // The stored login verifier must not be sufficient to open recovery records.
-    this.pairingKey = scryptSync(password, JSON.stringify(['dsh-pairing-storage/v1', account, salt]), 32)
-    this.state = previous ?? { version: 2, account, salt, verifier, devices: {}, tokens: {} }
-    if (this.state.account !== account) {
-      this.state.devices = {}
-      delete this.state.memberships
+  constructor(file: string, account: string, password: string, pairingEnabled?: boolean)
+  constructor(file: string, options: MultiAccountStoreOptions, password?: undefined, pairingEnabled?: boolean)
+  constructor(
+    file: string,
+    accountOrOptions: string | MultiAccountStoreOptions,
+    password?: string,
+    pairingEnabled = true,
+  ) {
+    this.file = file
+    if (typeof accountOrOptions === 'string') {
+      this.multi = false
+      this.account = accountOrOptions
+      this.multiAccounts = undefined
+      let previous: LegacyState | undefined
+      if (existsSync(file)) {
+        const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
+        const version = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+          ? (parsed as { version?: unknown }).version
+          : undefined
+        if (version === 3) throw new Error('Cannot open a multi-account state file in single-account mode.')
+        previous = stateSchema.parse(parsed)
+      }
+      const salt = previous?.salt ?? secret()
+      const verifier = scryptSync(password ?? '', salt, 32).toString('hex')
+      // The stored login verifier must not be sufficient to open recovery records.
+      this.pairingKey = scryptSync(password ?? '', JSON.stringify(['dsh-pairing-storage/v1', this.account, salt]), 32)
+      this.state = previous
+        ? { ...previous, version: 2 }
+        : { version: 2, account: this.account, salt, verifier, devices: {}, tokens: {} }
+      if (this.state.account !== this.account) {
+        this.state.devices = {}
+        delete this.state.memberships
+      }
+      if (this.state.account !== this.account || !equal(this.state.verifier, verifier)) {
+        this.state.tokens = {}
+        delete this.state.pairings
+      }
+      if (!pairingEnabled) delete this.state.pairings
+      this.state.version = 2
+      Object.assign(this.state, { account: this.account, verifier })
+      this.saveSync()
+      return
     }
-    if (this.state.account !== account || !equal(this.state.verifier, verifier)) {
-      this.state.tokens = {}
-      delete this.state.pairings
+    this.multi = true
+    this.account = ''
+    this.multiAccounts = new Map(
+      [...accountOrOptions.accounts].map(([id, account]) =>
+        [id, { email: account.email, passwordVersion: account.passwordVersion }] as const),
+    )
+    this.pairingKey = Buffer.from(accountOrOptions.pairingKey)
+    if (!existsSync(file)) {
+      this.state = this.freshMultiState()
+    } else {
+      const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
+      const version = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as { version?: unknown }).version
+        : undefined
+      if (version === 3) {
+        this.state = runtimeMultiState(stateV3Schema.parse(parsed))
+        if (!pairingEnabled) delete this.state.pairings
+        else if (this.state.pairings !== undefined) {
+          // Validate every sealed recovery record before any state write so a
+          // mismatched deployment key fails closed and leaves the file intact.
+          for (const [id, sealed] of Object.entries(this.state.pairings)) this.openPairing(id, sealed)
+        }
+        this.reconcileAccountCredentials()
+      } else if (version === 1 || version === 2) {
+        this.state = this.migrateLegacyState(stateSchema.parse(parsed), accountOrOptions)
+      } else {
+        stateSchema.parse(parsed)
+        throw new Error('Unsupported state file version.')
+      }
     }
     if (!pairingEnabled) delete this.state.pairings
-    this.state.version = 2
-    Object.assign(this.state, { account, verifier })
     this.saveSync()
+  }
+  private freshMultiState(): StoreState {
+    const accounts: MultiState['accounts'] = {}
+    for (const [id, account] of this.multiAccounts ?? []) accounts[id] = { passwordVersion: account.passwordVersion }
+    return { version: 3, account: '', salt: '', verifier: '', accounts, devices: {}, tokens: {} }
+  }
+  private migrateLegacyState(legacy: LegacyState, options: MultiAccountStoreOptions): StoreState {
+    const legacyAccountId = options.legacyAccountId
+    if (legacyAccountId === undefined) {
+      throw new Error('Legacy account mapping is required to migrate the state file.')
+    }
+    const entry = this.multiAccounts?.get(legacyAccountId)
+    if (entry === undefined) {
+      throw new Error('Legacy account mapping does not reference a configured account.')
+    }
+    if (normalizeAccountName(entry.email) !== normalizeAccountName(legacy.account)) {
+      throw new Error('Legacy account mapping does not match the existing state account.')
+    }
+    const accounts: MultiState['accounts'] = {}
+    for (const [id, account] of this.multiAccounts ?? []) accounts[id] = { passwordVersion: account.passwordVersion }
+    const devices: Record<string, SavedDevice> = {}
+    const standardIds = new Set<string>()
+    for (const [id, saved] of Object.entries(legacy.devices)) {
+      const oldOwner = saved.ownerAccount ?? legacy.account
+      const oldKind = saved.accountKind ?? (oldOwner === legacy.account ? 'standard' : 'device_only')
+      if (oldKind === 'standard' && oldOwner === legacy.account) {
+        standardIds.add(id)
+        standardIds.add(saved.descriptor.deviceId)
+        devices[id] = { ...saved, ownerAccount: legacyAccountId, accountKind: 'standard' }
+      } else {
+        devices[id] = {
+          ...saved,
+          ownerAccount: saved.ownerAccount ?? (oldOwner || legacyAccountId),
+          accountKind: 'device_only',
+        }
+      }
+    }
+    let memberships: Record<string, SavedMembership> | undefined
+    if (legacy.memberships !== undefined) {
+      memberships = {}
+      for (const [key, edge] of Object.entries(legacy.memberships)) {
+        memberships[key] = edge.ownerAccount === legacy.account
+          ? { ...edge, ownerAccount: legacyAccountId }
+          : { ...edge }
+      }
+    }
+    const tokens: Record<string, SavedToken> = {}
+    for (const key in legacy.tokens) {
+      if (!Object.hasOwn(legacy.tokens, key)) continue
+      const value = legacy.tokens[key]!
+      if (standardIds.has(value.deviceId)) tokens[key] = value
+    }
+    return {
+      version: 3,
+      account: '',
+      salt: '',
+      verifier: '',
+      accounts,
+      membershipOwnerOverrides: { [legacyAccountId]: legacy.account },
+      devices,
+      ...(memberships === undefined ? {} : { memberships }),
+      tokens,
+    }
+  }
+  private hasStandardDevicesOwnedBy(accountId: string): boolean {
+    return Object.values(this.state.devices).some(
+      device => this.ownerOf(device) === accountId && this.accountKindOf(device) === 'standard',
+    )
+  }
+  private reconcileAccountCredentials(): void {
+    const current = this.multiAccounts
+    if (current === undefined) return
+    const stored = this.state.accounts ?? {}
+    const next: MultiState['accounts'] = {}
+    const invalidated = new Set<string>()
+    for (const [id, account] of current) {
+      const known = Object.hasOwn(stored, id)
+      if (!known && this.hasStandardDevicesOwnedBy(id)) {
+        throw new Error('Account credential state does not match the existing device ownership.')
+      }
+      const previous = known ? stored[id] : undefined
+      if (previous === undefined || previous.passwordVersion !== account.passwordVersion) invalidated.add(id)
+      next[id] = { passwordVersion: account.passwordVersion }
+    }
+    for (const id of Object.keys(stored)) {
+      if (!current.has(id)) invalidated.add(id)
+    }
+    if (invalidated.size > 0) this.invalidateAccountCredentials(invalidated)
+    this.state.accounts = next
+  }
+  private invalidateAccountCredentials(accountIds: ReadonlySet<string>): void {
+    const affectedDevices = new Set<string>()
+    for (const [id, device] of Object.entries(this.state.devices)) {
+      if (accountIds.has(this.ownerOf(device))) affectedDevices.add(id)
+    }
+    if (affectedDevices.size > 0) {
+      const tokens: Record<string, SavedToken> = {}
+      for (const key in this.state.tokens) {
+        if (!Object.hasOwn(this.state.tokens, key)) continue
+        const value = this.state.tokens[key]!
+        if (!affectedDevices.has(value.deviceId)) tokens[key] = value
+      }
+      this.state.tokens = tokens
+    }
+    if (this.state.pairings !== undefined && Object.keys(this.state.pairings).length > 0) {
+      const retained: Record<string, string> = {}
+      for (const [id, sealed] of Object.entries(this.state.pairings)) {
+        // Decrypt strictly: an incorrect pairing key must fail before any
+        // reconciled state is written back to disk.
+        const session = this.openPairing(id, sealed)
+        const owner = this.pairingSessionOwner(session)
+        if (owner !== undefined && accountIds.has(owner)) continue
+        retained[id] = sealed
+      }
+      if (Object.keys(retained).length > 0) this.state.pairings = retained
+      else delete this.state.pairings
+    }
+  }
+  private pairingSessionOwner(session: PairingSession): string | undefined {
+    const deviceIds = new Set<string>([session.host.deviceId])
+    if (session.mobile) deviceIds.add(session.mobile.deviceId)
+    if (session.hostCredentials) deviceIds.add(session.hostCredentials.device.deviceId)
+    if (session.mobileCredentials) deviceIds.add(session.mobileCredentials.device.deviceId)
+    let owner: string | undefined
+    for (const id of deviceIds) {
+      const device = Object.hasOwn(this.state.devices, id) ? this.state.devices[id] : undefined
+      if (!device) continue
+      const deviceOwner = this.ownerOf(device)
+      if (owner === undefined) owner = deviceOwner
+      else if (owner !== deviceOwner) return undefined
+    }
+    return owner
+  }
+  private serializeMultiState(snapshot?: SaveSnapshot): string {
+    const devices = snapshot?.devices ?? this.state.devices
+    const memberships = snapshot?.memberships ?? this.state.memberships
+    const tokens = snapshot?.tokens ?? this.state.tokens
+    const pairings = snapshot?.pairings ?? this.state.pairings
+    return JSON.stringify({
+      ...(pairings && Object.keys(pairings).length > 0 ? { pairings } : {}),
+      version: 3,
+      accounts: this.state.accounts ?? {},
+      ...(this.state.membershipOwnerOverrides && Object.keys(this.state.membershipOwnerOverrides).length > 0
+        ? { membershipOwnerOverrides: this.state.membershipOwnerOverrides }
+        : {}),
+      devices,
+      ...(memberships && Object.keys(memberships).length > 0 ? { memberships } : {}),
+      tokens,
+    })
   }
   private saveSync(): void {
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 })
     const tmp = `${this.file}.tmp`
-    writeFileSync(tmp, JSON.stringify(this.state), { mode: 0o600 })
+    writeFileSync(tmp, this.multi ? this.serializeMultiState() : JSON.stringify(this.state), { mode: 0o600 })
     renameSync(tmp, this.file)
   }
   private save(snapshot?: SaveSnapshot, options?: SaveOptions): Promise<void> {
@@ -188,15 +451,26 @@ export class Store {
       const memberships = snapshot?.memberships ?? this.state.memberships
       const tokens = snapshot?.tokens ?? this.state.tokens
       const pairings = snapshot?.pairings ?? this.state.pairings
-      const header = JSON.stringify({
-        ...(pairings && Object.keys(pairings).length > 0 ? { pairings } : {}),
-        version: this.state.version,
-        account: this.state.account,
-        salt: this.state.salt,
-        verifier: this.state.verifier,
-        devices,
-        ...(memberships && Object.keys(memberships).length > 0 ? { memberships } : {}),
-      })
+      const header = this.multi
+        ? JSON.stringify({
+            ...(pairings && Object.keys(pairings).length > 0 ? { pairings } : {}),
+            version: 3,
+            accounts: this.state.accounts ?? {},
+            ...(this.state.membershipOwnerOverrides && Object.keys(this.state.membershipOwnerOverrides).length > 0
+              ? { membershipOwnerOverrides: this.state.membershipOwnerOverrides }
+              : {}),
+            devices,
+            ...(memberships && Object.keys(memberships).length > 0 ? { memberships } : {}),
+          })
+        : JSON.stringify({
+            ...(pairings && Object.keys(pairings).length > 0 ? { pairings } : {}),
+            version: this.state.version,
+            account: this.state.account,
+            salt: this.state.salt,
+            verifier: this.state.verifier,
+            devices,
+            ...(memberships && Object.keys(memberships).length > 0 ? { memberships } : {}),
+          })
       const tokenKeys = Object.keys(tokens)
       const parts: string[] = [header.slice(0, -1), ',"tokens":{']
       for (let i = 0; i < tokenKeys.length; i += TOKEN_SERIALIZE_CHUNK_SIZE) {
@@ -236,21 +510,23 @@ export class Store {
     return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString('base64url')
   }
 
+  private openPairing(id: string, value: string): PairingSession {
+    const data = Buffer.from(value, 'base64url')
+    const decipher = createDecipheriv('aes-256-gcm', this.pairingKey, data.subarray(0, 12))
+    decipher.setAAD(Buffer.from(id))
+    decipher.setAuthTag(data.subarray(12, 28))
+    const plaintext = Buffer.concat([decipher.update(data.subarray(28)), decipher.final()])
+    try {
+      const session = JSON.parse(plaintext.toString()) as PairingSession
+      if (session.sessionId !== id) throw new Error('Invalid pairing record')
+      return session
+    } finally {
+      plaintext.fill(0)
+    }
+  }
+
   loadPairings(): PairingSession[] {
-    return Object.entries(this.state.pairings ?? {}).map(([id, value]) => {
-      const data = Buffer.from(value, 'base64url')
-      const decipher = createDecipheriv('aes-256-gcm', this.pairingKey, data.subarray(0, 12))
-      decipher.setAAD(Buffer.from(id))
-      decipher.setAuthTag(data.subarray(12, 28))
-      const plaintext = Buffer.concat([decipher.update(data.subarray(28)), decipher.final()])
-      try {
-        const session = JSON.parse(plaintext.toString()) as PairingSession
-        if (session.sessionId !== id) throw new Error('Invalid pairing record')
-        return session
-      } finally {
-        plaintext.fill(0)
-      }
-    })
+    return Object.entries(this.state.pairings ?? {}).map(([id, value]) => this.openPairing(id, value))
   }
 
   async savePairings(updates: PairingSession[], removed: string[] = []): Promise<void> {
@@ -263,11 +539,30 @@ export class Store {
     })
   }
 
+  private isConfiguredAccount(ownerAccount: string): boolean {
+    return this.multi ? (this.multiAccounts?.has(ownerAccount) ?? false) : ownerAccount === this.account
+  }
+  private accountEmail(ownerAccount: string): string | undefined {
+    if (!this.multi) return ownerAccount === this.account ? this.account : undefined
+    return this.multiAccounts?.get(ownerAccount)?.email
+  }
+
   canRecoverPairing(credentials: PairingSideCredentials): boolean {
-    if (credentials.accountKind !== 'standard' || credentials.account !== this.account) return false
+    if (credentials.accountKind !== 'standard') return false
+    const device = this.getRaw(credentials.device.deviceId)
+    if (!device || device.revoked || !this.belongsToConfiguredAccount(device)) return false
+    if (device.descriptor.identityKey !== credentials.device.identityKey
+      || device.descriptor.role !== credentials.device.role) return false
     const token = this.state.tokens[hash(credentials.tokens.refreshToken)]
-    return token?.kind === 'refresh' && token.deviceId === credentials.device.deviceId
-      && !token.used && token.expires > Date.now()
+    if (!(token?.kind === 'refresh' && token.deviceId === credentials.device.deviceId
+      && !token.used && token.expires > Date.now())) return false
+    const ownerAccount = this.ownerOf(device)
+    if (!this.multi) return credentials.account === this.account
+    const email = this.accountEmail(ownerAccount)
+    if (email === undefined) return false
+    // The wire protocol exposes the account email; ownership comes from the device record.
+    credentials.account = email
+    return true
   }
 
   get(id: string): SavedDevice {
@@ -275,6 +570,17 @@ export class Store {
     if (!d) throw new ApiError('DEVICE_NOT_FOUND', 404)
     if (d.revoked) throw new ApiError('DEVICE_REVOKED', 403)
     if (!this.belongsToConfiguredAccount(d)) throw new ApiError('DEVICE_SCOPE_REQUIRED', 403)
+    return d
+  }
+  getForAccount(id: string, ownerAccount: string): SavedDevice {
+    const d = Object.hasOwn(this.state.devices, id) ? this.state.devices[id] : undefined
+    if (!d || this.ownerOf(d) !== ownerAccount || !this.isConfiguredAccount(ownerAccount)) {
+      throw new ApiError('DEVICE_NOT_FOUND', 404)
+    }
+    if (d.revoked) throw new ApiError('DEVICE_REVOKED', 403)
+    if (this.accountKindOf(d) !== 'standard' || !this.belongsToConfiguredAccount(d)) {
+      throw new ApiError('DEVICE_SCOPE_REQUIRED', 403)
+    }
     return d
   }
   getRaw(id: string): SavedDevice | undefined {
@@ -286,19 +592,27 @@ export class Store {
   // Retain old device-only records to prevent identity reuse, without granting
   // them access to this instance or silently transferring them to the Web owner.
   private belongsToConfiguredAccount(d: SavedDevice): boolean {
-    return this.ownerOf(d) === this.account && this.accountKindOf(d) === 'standard'
+    return this.isConfiguredAccount(this.ownerOf(d)) && this.accountKindOf(d) === 'standard'
   }
   list(): SavedDevice[] {
     return Object.values(this.state.devices).filter(d => !d.revoked && this.belongsToConfiguredAccount(d))
   }
-  ownerOf(d: SavedDevice): string { return d.ownerAccount ?? this.account }
+  ownerOf(d: SavedDevice): string { return d.ownerAccount ?? (this.multi ? '' : this.account) }
   accountKindOf(d: SavedDevice): 'standard' | 'device_only' {
-    return d.accountKind ?? (this.ownerOf(d) === this.account ? 'standard' : 'device_only')
+    if (d.accountKind !== undefined) return d.accountKind
+    return !this.multi && this.ownerOf(d) === this.account ? 'standard' : 'device_only'
   }
   isPairingRestricted(d: SavedDevice): boolean { return d.pairingRestricted === true }
   isInboundOnly(d: SavedDevice): boolean { return d.inboundOnly === true }
   listForAccount(account: string): SavedDevice[] {
     return this.list().filter(d => this.ownerOf(d) === account)
+  }
+  membershipOwner(ownerAccount: string): string {
+    if (!this.multi) return ownerAccount
+    const overrides = this.state.membershipOwnerOverrides
+    return overrides !== undefined && Object.hasOwn(overrides, ownerAccount)
+      ? overrides[ownerAccount]!
+      : ownerAccount
   }
   membershipFor(sourceId: string, targetId: string): { membershipId: string; authorizedAt: number } | undefined {
     const source = this.getRaw(sourceId)
@@ -306,7 +620,8 @@ export class Store {
     if (!source || !target || source.revoked || target.revoked) return undefined
     if (source.descriptor.role === target.descriptor.role) return undefined
     if (!this.belongsToConfiguredAccount(source) || !this.belongsToConfiguredAccount(target)) return undefined
-    const owner = this.account
+    const owner = this.ownerOf(source)
+    if (this.ownerOf(target) !== owner) return undefined
     const hostId = source.descriptor.role === 'host' ? sourceId : targetId
     const clientId = source.descriptor.role === 'client' ? sourceId : targetId
     const key = membershipKey(hostId, clientId)
@@ -318,7 +633,8 @@ export class Store {
       return { membershipId: edge.membershipId, authorizedAt: edge.authorizedAt }
     }
     if (!this.isPairingRestricted(source) && !this.isPairingRestricted(target)) {
-      return { membershipId: `account:${hash(JSON.stringify([owner, hostId, clientId]))}`, authorizedAt: 0 }
+      const namespace = this.membershipOwner(owner)
+      return { membershipId: `account:${hash(JSON.stringify([namespace, hostId, clientId]))}`, authorizedAt: 0 }
     }
     return undefined
   }
@@ -409,7 +725,14 @@ export class Store {
     }
     const conflict = this.pairingDeviceFailure(host) ?? this.pairingDeviceFailure(mobile)
     if (conflict) return conflict
-    if (!this.getRaw(host.deviceId) && !this.getRaw(mobile.deviceId)) return 'PAIRING_REQUIRED'
+    const existingHost = this.getRaw(host.deviceId)
+    const existingMobile = this.getRaw(mobile.deviceId)
+    if (!existingHost && !existingMobile) return 'PAIRING_REQUIRED'
+    const hostOwner = existingHost ? this.ownerOf(existingHost) : undefined
+    const mobileOwner = existingMobile ? this.ownerOf(existingMobile) : undefined
+    if (hostOwner !== undefined && mobileOwner !== undefined && hostOwner !== mobileOwner) {
+      return 'PAIRING_ACCOUNT_CONFLICT'
+    }
     return undefined
   }
 
@@ -424,7 +747,17 @@ export class Store {
       if (failureReason) return { ok: false, failureReason }
       const existingHost = this.getRaw(hostInput.deviceId)
       const existingMobile = this.getRaw(mobileInput.deviceId)
-      const ownerAccount = this.account
+      let ownerAccount = this.account
+      if (this.multi) {
+        const owners = new Set<string>()
+        if (existingHost) owners.add(this.ownerOf(existingHost))
+        if (existingMobile) owners.add(this.ownerOf(existingMobile))
+        if (owners.size === 0) return { ok: false, failureReason: 'PAIRING_REQUIRED' }
+        if (owners.size > 1) return { ok: false, failureReason: 'PAIRING_ACCOUNT_CONFLICT' }
+        ownerAccount = [...owners][0]!
+      }
+      const wireAccount = this.accountEmail(ownerAccount)
+      if (wireAccount === undefined) return { ok: false, failureReason: 'PAIRING_ACCOUNT_CONFLICT' }
       const accountKind = 'standard' as const
 
       const newCount = (existingHost ? 0 : 1) + (existingMobile ? 0 : 1)
@@ -483,7 +816,9 @@ export class Store {
       const candidateMemberships: Record<string, SavedMembership> = {
         ...(this.state.memberships ?? {}),
         [key]: {
-          membershipId: prevEdge && !prevEdge.revoked ? prevEdge.membershipId : randomUUID(),
+          membershipId: prevEdge && !prevEdge.revoked && prevEdge.ownerAccount === ownerAccount
+            ? prevEdge.membershipId
+            : randomUUID(),
           hostDeviceId: hostInput.deviceId,
           clientDeviceId: mobileInput.deviceId,
           ownerAccount,
@@ -496,7 +831,7 @@ export class Store {
       const credentials = {
         membershipId: candidateMemberships[key]!.membershipId,
         hostCredentials: {
-          account: ownerAccount,
+          account: wireAccount,
           accountKind,
           device: hostInput,
           inboundOnly: this.isInboundOnly(hostDevice),
@@ -504,7 +839,7 @@ export class Store {
           tokens: hostPrep.issued,
         },
         mobileCredentials: {
-          account: ownerAccount,
+          account: wireAccount,
           accountKind,
           device: mobileInput,
           inboundOnly: this.isInboundOnly(mobileDevice),
@@ -527,12 +862,25 @@ export class Store {
       return { ok: true, ...credentials }
     })
   }
+  private resolveOwnerAccount(ownerAccount?: string): string {
+    if (!this.multi) {
+      if (ownerAccount !== undefined && ownerAccount !== this.account) {
+        throw new ApiError('DEVICE_OWNERSHIP_REQUIRED', 403)
+      }
+      return this.account
+    }
+    if (ownerAccount === undefined || !this.isConfiguredAccount(ownerAccount)) {
+      throw new ApiError('DEVICE_OWNERSHIP_REQUIRED', 403)
+    }
+    return ownerAccount
+  }
   /** Only replace credentials. The CLI's descriptor may predate a rename or Host upgrade. */
-  async reauthorize(descriptor: AccountDeviceDescriptor, authorize: () => void): Promise<IssuedTokens> {
+  async reauthorize(descriptor: AccountDeviceDescriptor, authorize: () => void, ownerAccount?: string): Promise<IssuedTokens> {
     return this.enqueue(async () => {
       authorize()
+      const owner = this.resolveOwnerAccount(ownerAccount)
       const { deviceId, identityKey, role } = descriptor
-      const current = this.get(deviceId)
+      const current = this.multi ? this.getForAccount(deviceId, owner) : this.get(deviceId)
       if (this.isPairingRestricted(current) || this.isInboundOnly(current)) throw new ApiError('DEVICE_SCOPE_REQUIRED', 403)
       if (current.descriptor.identityKey !== identityKey || current.descriptor.role !== role
         || this.hasOtherDeviceWithKey(deviceId, identityKey)) throw new ApiError('PEER_IDENTITY_MISMATCH', 409)
@@ -543,13 +891,21 @@ export class Store {
       return issued
     })
   }
-  async register(descriptor: AccountDeviceDescriptor, options?: { allowExisting?: boolean; authorize?: () => void }): Promise<IssuedTokens> {
+  async register(
+    descriptor: AccountDeviceDescriptor,
+    options?: { allowExisting?: boolean; authorize?: () => void; ownerAccount?: string },
+  ): Promise<IssuedTokens> {
     return this.enqueue(async () => {
       options?.authorize?.()
+      const ownerAccount = this.resolveOwnerAccount(options?.ownerAccount)
       const allowExisting = options?.allowExisting ?? true
       const old = Object.hasOwn(this.state.devices, descriptor.deviceId) ? this.state.devices[descriptor.deviceId] : undefined
+      if (this.multi && old && this.ownerOf(old) !== ownerAccount) {
+        throw new ApiError('DEVICE_OWNERSHIP_REQUIRED', 403)
+      }
       if (old?.revoked) throw new ApiError('DEVICE_REVOKED', 403)
-      if (old && (this.isPairingRestricted(old) || !this.belongsToConfiguredAccount(old))) {
+      if (old && (this.isPairingRestricted(old) || !this.belongsToConfiguredAccount(old)
+        || (this.multi && this.accountKindOf(old) !== 'standard'))) {
         throw new ApiError('DEVICE_SCOPE_REQUIRED', 403)
       }
       if (old && !allowExisting) throw new ApiError('INVALID_MESSAGE', 409)
@@ -561,7 +917,9 @@ export class Store {
       const oldLastSeenAt = old?.lastSeenAt ?? 0
       const oldClientVersion = old?.descriptor.clientVersion
       const oldHarnessVersion = old?.descriptor.role === 'host' ? old.descriptor.harnessVersion : undefined
-      const candidateDevice: SavedDevice = { descriptor: { ...descriptor }, revoked: false, lastSeenAt: oldLastSeenAt }
+      const candidateDevice: SavedDevice = this.multi
+        ? { descriptor: { ...descriptor }, revoked: false, lastSeenAt: oldLastSeenAt, ownerAccount, accountKind: 'standard' }
+        : { descriptor: { ...descriptor }, revoked: false, lastSeenAt: oldLastSeenAt }
       const candidateDevices: Record<string, SavedDevice> = { ...this.state.devices, [descriptor.deviceId]: candidateDevice }
       // A login refreshes credentials only. Keep revoked edges until explicit re-pairing.
       const { tokens: candidateTokens, issued } = this.prepareIssue(
@@ -585,11 +943,9 @@ export class Store {
           committedDescriptor.harnessVersion = old.descriptor.harnessVersion
         }
       }
-      this.state.devices[descriptor.deviceId] = {
-        descriptor: committedDescriptor,
-        revoked: false,
-        lastSeenAt: committedLastSeenAt,
-      }
+      this.state.devices[descriptor.deviceId] = this.multi
+        ? { ...candidateDevice, descriptor: committedDescriptor, lastSeenAt: committedLastSeenAt }
+        : { descriptor: committedDescriptor, revoked: false, lastSeenAt: committedLastSeenAt }
       this.state.tokens = candidateTokens
       if (old) this.onInvalidate(descriptor.deviceId)
       return issued

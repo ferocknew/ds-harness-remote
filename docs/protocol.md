@@ -5,7 +5,7 @@
 
 状态：维护中的 v1 线协议；实现支持通过 capability 协商，不以文档示例或软件版本推断
 协议版本：`1`
-实现状态：**当前仓库实现 Client/Plugin 侧协议与最小单账号 Server（可配置 WebRTC / TURN 和加密 Relay）；完整 Server 由独立项目实现**
+实现状态：**当前仓库实现 Client/Plugin 侧协议与最小自部署 Server（可配置 WebRTC / TURN 和加密 Relay，支持单账号与预置多账号）；完整 Server 由独立项目实现**
 
 ### Claude ACP Host 实验性接入（Issue #125）
 
@@ -21,7 +21,7 @@
 - Plugin 的官方 Typert / Session V3 tunnel、加密、重连和 capability 行为
 - Android / iOS 共享 Client、HarmonyOS 原生 Client、Browser Launcher 和协议互操作向量
 
-`apps/server` 实现本文的单账号注册/刷新、设备发现、Control、WebRTC signaling/TURN credential 与 Relay 子集；范围见 [最小 Server](../apps/server/README.md)。其余多账号、主机匹配码、Browser 授权、独立 Relay attach/resume 与 Admin 能力仍属于独立 Server，不得把未实现的能力声明为可用。
+`apps/server` 实现本文的账号登录（单账号或预置多账号）、注册/刷新、设备发现、Control、WebRTC signaling/TURN credential 与 Relay 子集；范围见 [最小 Server](../apps/server/README.md)，多账号部署与迁移见[多账号方案](requirements/20261222/server_multi_account.md)。主机匹配码、Browser 授权、独立 Relay attach/resume 与 Admin 能力仍属于独立 Server，不得把未实现的能力声明为可用。
 
 任何与本文不一致的示例代码都视为未完成实现，不能反向修改协议语义。退役的 Android 自定义业务 RPC 不兼容；破坏现有线协议兼容性的变更必须提升协议版本。
 
@@ -363,7 +363,9 @@ Content-Type: application/json
 
 账号归属是访问边界。每次 Host 或 Client 注册时，Server 为该设备与同账号下所有
 未撤销的异角色设备建立 membership；后注册的 Host 或 Client 必须得到相同结果。
-已撤销授权边在同账号设备重新注册时恢复，因为账号状态是权威来源。
+独立完整 Server 上，已撤销授权边在同账号设备普通注册时恢复，因为账号状态是权威来源。
+自部署 Server（`apps/server`）保留普通同账号 Host/Client 自动派生的 membership。已撤销的
+单对授权边不因重新注册或重新授权恢复，重新扫码并经 Host 本机确认才可恢复该关系。
 
 规范要求：
 
@@ -379,6 +381,7 @@ Content-Type: application/json
   客户端必须读完所有页；每页完成授权/在线查询后再读取下一页，最多 8 路并发。
   老服务端忽略 limit 并返回完整列表时仍限制并发，错误或取消不能被当成成功的部分列表。
 - 设备详情、presence、TURN 和连接请求继续校验 membership，防止 IDOR。
+- 自部署 Server 多账号模式下，账号归属以预置账号 ID 固定，登录资料与配对凭据中的 `account` 仍为登录名。账号设备列表与管理、设备详情与 presence 按归属隔离。跨账号设备详情或 presence 与未知设备一致返回 `404 DEVICE_NOT_FOUND`，跨账号 `connect.request` 与未知 Host 一致返回 `HOST_OFFLINE`。
 - Server 发出 `connect.incoming` 前再次校验双方账号一致，历史跨账号授权边无效。
 - Host 只接受 `authorization: "account"` 的连接事件，并使用自己的 device token
   调用 `GET /api/v1/devices/{clientDeviceId}`；Host 校验详情中的 membership、Client 角色，以及设备 ID 和公钥与事件的一致性，再按 §11 的本机信任规则绑定该连接。
@@ -2472,11 +2475,11 @@ This adds no new wire format or capability and requires an updated Host plugin.
 ## Optional WebRTC control recovery
 
 The additive `transport.webrtc.resume.v1` contract is specified in
-[WebRTC control recovery](design/control-recovery.md). After Noise authentication, both endpoints send `connection.lease.request` with `{ connectionId, requestId, ticket }`. A matching `connection.lease.ack` carries both IDs, a replacement ticket and `leaseMs: 300000`. An explicit `connection.lease.close` identifies the connection by `connectionId`. Only a confirmed, unexpired lease permits continued use of a healthy data channel after control loss. The bundled single-account Server does not advertise this capability.
+[WebRTC control recovery](design/control-recovery.md). After Noise authentication, both endpoints send `connection.lease.request` with `{ connectionId, requestId, ticket }`. A matching `connection.lease.ack` carries both IDs, a replacement ticket and `leaseMs: 300000`. An explicit `connection.lease.close` identifies the connection by `connectionId`. Only a confirmed, unexpired lease permits continued use of a healthy data channel after control loss. The bundled self-hosted Server does not advertise this capability.
 
 ## Device pairing v1
 
-The full Server and the self-hosted `apps/server` support phone confirmation followed by one local Host code submission. On `apps/server`, at least one device must already have an active registration under the configured Web account. Pairing grants access only to the confirmed pair and never creates a separate `device_only` account on that Server. New Hosts accept incoming connections only. See the [pairing contract and mobile integration](device-pairing-v1.md).
+The full Server and the self-hosted `apps/server` support phone confirmation followed by one local Host code submission. On `apps/server`, at least one device must already have an active registration under one of the configured Web accounts. Both endpoints already registered under different accounts are rejected with `409 PAIRING_ACCOUNT_CONFLICT`, and a new device inherits the registered peer's account. Pairing grants access only to the confirmed pair and never creates a separate `device_only` account on that Server. New Hosts accept incoming connections only. See the [pairing contract and mobile integration](device-pairing-v1.md).
 
 ### Remote official attachment uploads
 

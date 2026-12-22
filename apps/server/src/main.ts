@@ -10,6 +10,7 @@ import {
 import { parseLogLevel } from './logger.js'
 import { parseIceConfig } from './ice.js'
 import { parseWebrtcFallbackTimeoutMs } from './config.js'
+import { loadAccountsFile } from './accounts.js'
 
 const port = Number(process.env.DSH_SERVER_PORT ?? '8080')
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid DSH_SERVER_PORT.')
@@ -20,10 +21,13 @@ const helloTimeoutMs = parseHelloTimeout(process.env.DSH_SERVER_HELLO_TIMEOUT_MS
 const forceTerminateGraceMs = parseForceTerminateGrace(process.env.DSH_SERVER_FORCE_TERMINATE_GRACE_MS)
 const maxFramesPerSec = parseMaxFramesPerSec(process.env.DSH_SERVER_MAX_FRAMES_PER_SEC)
 const logLevel = parseLogLevel(process.env.DSH_SERVER_LOG_LEVEL)
+const accountsFile = process.env.DSH_SERVER_ACCOUNTS_FILE?.trim()
+const accounts = accountsFile ? loadAccountsFile(resolve(accountsFile)) : undefined
 
 const app = createRemoteServer({
   account: process.env.DSH_SERVER_ACCOUNT ?? '',
   password: process.env.DSH_SERVER_PASSWORD ?? '',
+  ...(accounts === undefined ? {} : { accounts }),
   publicUrl: process.env.DSH_SERVER_PUBLIC_URL ?? `http://localhost:${port}`,
   dataFile: resolve(process.env.DSH_SERVER_DATA_FILE ?? 'data/state.json'),
   trustedProxyIps: (process.env.DSH_SERVER_TRUSTED_PROXY_IPS ?? '').split(',').map(value => value.trim()).filter(Boolean),

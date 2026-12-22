@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import type { Server } from 'node:http'
+import { fileURLToPath } from 'node:url'
 import type { P2pSignaling } from './p2p.js'
 import { WebSocket, WebSocketServer } from 'ws'
 import {
@@ -30,6 +32,8 @@ export interface GatewayOptions extends GatewayTimingOptions {
   logger?: Logger
   /** Advertise `transport.turn` (and accept TURN credential requests). */
   turnEnabled?: boolean
+  /** Multi-account mode hides other owners' devices as offline. */
+  multiAccount?: boolean
   webrtcFallbackTimeoutMs?: number
   /** Called when an online Host updates its accepted `AttentionDigest`. */
   onAttentionSignal?: (hostId: string, hostName: string, digest: AttentionDigest) => void
@@ -143,6 +147,15 @@ function errorCode(error: unknown): string | undefined {
   }
 }
 
+const SERVER_PACKAGE_VERSION = ((): string => {
+  const manifest = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')) as { version?: unknown }
+  if (typeof manifest.version !== 'string' || !/^[0-9A-Za-z][0-9A-Za-z.+-]*$/.test(manifest.version)) {
+    throw new Error('Invalid Server package manifest version.')
+  }
+  return manifest.version
+})()
+const SERVER_VERSION = `self-hosted/${SERVER_PACKAGE_VERSION}`
+
 export class Gateway {
   readonly peers = new Map<string, Peer>()
   private readonly clientSockets = new Map<string, Set<Peer>>()
@@ -155,6 +168,7 @@ export class Gateway {
   private readonly onAttentionSignal?: (hostId: string, hostName: string, digest: AttentionDigest) => void
   private readonly onAttentionClear?: (hostId: string) => void
   readonly turnEnabled: boolean
+  private readonly multiAccount: boolean
   private readonly webrtcFallbackTimeoutMs?: number
   readonly helloTimeoutMs: number
   readonly heartbeatIntervalMs: number
@@ -175,6 +189,7 @@ export class Gateway {
     this.maxFramesPerSec = normalizeMaxFramesPerSec(options.maxFramesPerSec)
     this.logger = options.logger ?? new Logger('gateway', options.logLevel ?? 'info')
     this.turnEnabled = options.turnEnabled === true
+    this.multiAccount = options.multiAccount === true
     this.webrtcFallbackTimeoutMs = parseWebrtcFallbackTimeoutMs(options.webrtcFallbackTimeoutMs)
     this.onAttentionSignal = options.onAttentionSignal
     this.onAttentionClear = options.onAttentionClear
@@ -608,7 +623,7 @@ export class Gateway {
             ?? (webrtcEnabled && !this.turnEnabled ? DIRECT_ONLY_WEBRTC_FALLBACK_TIMEOUT_MS : WEBRTC_FALLBACK_TIMEOUT_MS)
           this.send(peer, createControlFrame('hello.ack', {
             protocol: 1,
-            serverVersion: 'self-hosted/0.1.0',
+            serverVersion: SERVER_VERSION,
             connectionSessionId: randomUUID(),
             heartbeatIntervalMs: this.heartbeatIntervalMs,
             maxControlFrameBytes: MAX_CONTROL_FRAME_BYTES,
@@ -679,10 +694,23 @@ export class Gateway {
       const request = frame.payload as ConnectRequestPayload
       if (peer.role !== 'client') throw new ApiError('MEMBERSHIP_REQUIRED')
       const targetDevice = this.store.getRaw(request.hostDeviceId)
-      if (targetDevice && !this.store.membershipFor(peer.id, request.hostDeviceId)) {
-        // No connectionId yet. Throwing here would close the Client's other Host links.
-        this.send(peer, createControlFrame('error', { code: 'MEMBERSHIP_REQUIRED', message: 'MEMBERSHIP_REQUIRED', retryable: false }))
-        return
+      if (targetDevice) {
+        if (this.multiAccount) {
+          const sourceDevice = this.store.getRaw(peer.id)
+          // Other owners' devices answer exactly like unknown targets (HOST_OFFLINE)
+          // before any online-state handling, so existence and liveness cannot be
+          // probed and the other account's Host socket is never touched. The legacy
+          // single-account device_only path keeps its existing MEMBERSHIP_REQUIRED.
+          if (sourceDevice && this.store.ownerOf(sourceDevice) !== this.store.ownerOf(targetDevice)) {
+            this.send(peer, createControlFrame('error', { code: 'HOST_OFFLINE', message: 'Host is offline.', retryable: true }))
+            return
+          }
+        }
+        if (!this.store.membershipFor(peer.id, request.hostDeviceId)) {
+          // No connectionId yet. Throwing here would close the Client's other Host links.
+          this.send(peer, createControlFrame('error', { code: 'MEMBERSHIP_REQUIRED', message: 'MEMBERSHIP_REQUIRED', retryable: false }))
+          return
+        }
       }
       const candidateHost = this.peers.get(request.hostDeviceId)
       if (candidateHost && Date.now() - candidateHost.lastPong > this.heartbeatDisconnectMs) {

@@ -1,0 +1,22 @@
+# Optional multi-account override for compose.yaml.
+# Usage: docker compose -f compose.yaml -f compose.multi-account.yaml up -d --build server
+#
+# Builds a local image from this fork's source, isolated from the upstream image tag, and
+# mounts ${DSH_SERVER_ACCOUNTS_FILE:-./accounts.json} read-only at a fixed container path.
+# Clear DSH_SERVER_ACCOUNT and DSH_SERVER_PASSWORD in .env before using this file: the
+# Server refuses to start when both account modes are configured at once.
+services:
+  server:
+    image: dsh-server-local:local
+    build:
+      context: ../..
+      dockerfile: apps/server/Dockerfile
+    environment:
+      DSH_SERVER_ACCOUNTS_FILE: /config/accounts.json
+    volumes:
+      - type: bind
+        source: ${DSH_SERVER_ACCOUNTS_FILE:-./accounts.json}
+        target: /config/accounts.json
+        read_only: true
+        bind:
+          create_host_path: false

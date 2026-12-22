@@ -7,6 +7,7 @@ import { isIP } from 'node:net'
 import { z } from 'zod'
 import { MAX_DEVICE_NAME_LENGTH, deviceRegistrationRequestSchema, deviceRefreshRequestSchema, parseWireJson, registerOwnedRoleRequestSchema } from '@ds-harness-remote/protocol'
 import { ApiError, Store, equal, hash, redactPersistError, secret } from './store.js'
+import { ACCOUNT_PASSWORD_MAX_LENGTH, type AccountsConfig, normalizeLoginEmail, parseAccountsConfig, verifyAccountPassword } from './accounts.js'
 import { Gateway } from './gateway.js'
 import {
   PAIRING_PROTOCOL,
@@ -46,8 +47,9 @@ export interface DevicePairingConfig {
 }
 
 export interface Config {
-  account: string
-  password: string
+  account?: string
+  password?: string
+  accounts?: AccountsConfig
   dataFile: string
   publicUrl: string
   trustedProxyIps?: readonly string[]
@@ -108,6 +110,9 @@ export {
 export type { GatewayTimingOptions, NormalizedGatewayOptions } from './config.js'
 
 const loginSchema = z.object({ email: z.string().min(1).max(254), password: z.string().min(1).max(1024) }).strict()
+// accounts.ts counts Unicode code points; allow the full UTF-16 width so every
+// configured supplementary-plane password is accepted here and checked by verify.
+const multiLoginSchema = z.object({ email: z.string().min(1).max(254), password: z.string().min(1).max(ACCOUNT_PASSWORD_MAX_LENGTH * 2) }).strict()
 const publicDir = fileURLToPath(new URL('../dist/public/', import.meta.url))
 function readAssets(): Map<string, Buffer> {
   if (!existsSync(publicDir)) return new Map()
@@ -187,8 +192,29 @@ export function clientAddress(req: IncomingMessage, trustedProxyIps: ReadonlySet
   if (forwarded === null) throw new ApiError('INVALID_MESSAGE')
   return forwarded
 }
+/**
+ * Per-server scrypt concurrency budget. Password verification runs on the
+ * libuv threadpool, so admitting unbounded login attempts would only pile up
+ * asynchronous work. If the small queue is full the request is rate limited
+ * instead of waiting without bound; per-source login rate limiting stays in
+ * front of this gate.
+ */
+const SCRYPT_MAX_CONCURRENT = 4
+const SCRYPT_MAX_QUEUED = 16
+
 export function createRemoteServer(config: Config) {
-  if (!config.account.trim() || config.password.length < 12) throw new Error('DSH_SERVER_ACCOUNT and DSH_SERVER_PASSWORD (at least 12 characters) are required.')
+  const accounts = config.accounts === undefined ? undefined : parseAccountsConfig(config.accounts)
+  const legacyAccount = (config.account ?? '').trim()
+  const legacyPassword = config.password ?? ''
+  if (accounts !== undefined) {
+    // Compose renders unset variables as empty strings; only non-empty legacy
+    // values conflict with the accounts file.
+    if (legacyAccount !== '' || legacyPassword !== '') {
+      throw new Error('DSH_SERVER_ACCOUNTS_FILE cannot be combined with DSH_SERVER_ACCOUNT or DSH_SERVER_PASSWORD.')
+    }
+  } else if (!legacyAccount || legacyPassword.length < 12) {
+    throw new Error('DSH_SERVER_ACCOUNT and DSH_SERVER_PASSWORD (at least 12 characters) are required.')
+  }
   const url = new URL(config.publicUrl)
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || url.hash) throw new Error('DSH_SERVER_PUBLIC_URL must be an HTTP(S) origin.')
   const trustedProxyIps = normalizeTrustedProxyIps(config.trustedProxyIps)
@@ -198,9 +224,68 @@ export function createRemoteServer(config: Config) {
     ? { enabled: config.devicePairing }
     : (config.devicePairing ?? {})
   const pairingEnabled = pairingCfg.enabled !== false
-  const store = new Store(config.dataFile, config.account.trim(), config.password, pairingEnabled)
+  const multiAccount = accounts !== undefined
+  const accountsByEmail = accounts === undefined
+    ? undefined
+    : new Map(accounts.accounts.map(entry => [normalizeLoginEmail(entry.email), entry] as const))
+  const accountEmailById = accounts === undefined
+    ? undefined
+    : new Map(accounts.accounts.map(entry => [entry.id, entry.email] as const))
+  const store = accounts === undefined
+    ? new Store(config.dataFile, legacyAccount, legacyPassword, pairingEnabled)
+    : new Store(config.dataFile, {
+        accounts: new Map(accounts.accounts.map(entry =>
+          [entry.id, { email: entry.email, passwordVersion: hash(entry.passwordHash) }] as const)),
+        pairingKey: Buffer.from(accounts.pairingStorageKey, 'base64url'),
+        ...(accounts.legacyAccountId === undefined ? {} : { legacyAccountId: accounts.legacyAccountId }),
+      }, undefined, pairingEnabled)
   const assets = readAssets()
-  const sessions = new Map<string, number>()
+  const sessions = new Map<string, { account: string; expiresAt: number }>()
+  let scryptInFlight = 0
+  const scryptQueue: Array<() => void> = []
+  async function withScryptSlot<T>(task: () => Promise<T>): Promise<T> {
+    if (scryptInFlight >= SCRYPT_MAX_CONCURRENT) {
+      if (scryptQueue.length >= SCRYPT_MAX_QUEUED) throw new ApiError('RATE_LIMITED', 429)
+      await new Promise<void>(resolve => scryptQueue.push(resolve))
+    } else {
+      scryptInFlight++
+    }
+    try {
+      return await task()
+    } finally {
+      const next = scryptQueue.shift()
+      if (next) next()
+      else scryptInFlight--
+    }
+  }
+  type AccountPrincipal = { account: string; email: string }
+  function accountPrincipal(account: string): AccountPrincipal | undefined {
+    const email = accountEmailById === undefined ? legacyAccount : accountEmailById.get(account)
+    return email === undefined ? undefined : { account, email }
+  }
+  function accountSession(req: IncomingMessage): AccountPrincipal | undefined {
+    const key = hash(token(req))
+    const session = sessions.get(key)
+    if (!session) return undefined
+    if (session.expiresAt <= Date.now()) { sessions.delete(key); return undefined }
+    const principal = accountPrincipal(session.account)
+    if (!principal) { sessions.delete(key); return undefined }
+    return principal
+  }
+  function accountAuth(req: IncomingMessage): AccountPrincipal {
+    const principal = accountSession(req)
+    if (!principal) throw new ApiError('ACCOUNT_AUTH_REQUIRED', 401)
+    return principal
+  }
+  function ownedAccountDevice(id: string, principal: AccountPrincipal): ReturnType<Store['get']> {
+    if (multiAccount) return store.getForAccount(id, principal.account)
+    const target = store.get(id)
+    if (store.ownerOf(target) !== principal.account) throw new ApiError('DEVICE_NOT_FOUND', 404)
+    return target
+  }
+  function accountProfile(principal: AccountPrincipal) {
+    return { account: principal.email, profile: { displayName: principal.email }, isAdmin: false }
+  }
   const limits = new Map<string, { count: number; until: number }>()
   function rate(key: string, max: number) {
     for (const [k, v] of limits) if (v.until < Date.now()) limits.delete(k)
@@ -213,16 +298,11 @@ export function createRemoteServer(config: Config) {
     if (authorization) return authorization.startsWith('Bearer ') ? authorization.slice(7) : ''
     return /(?:^|;\s*)dsh_session=([A-Za-z0-9_-]+)/.exec(req.headers.cookie ?? '')?.[1] ?? ''
   }
-  function accountAuth(req: IncomingMessage) {
-    const key = hash(token(req))
-    if ((sessions.get(key) ?? 0) <= Date.now()) { sessions.delete(key); throw new ApiError('ACCOUNT_AUTH_REQUIRED', 401) }
-  }
   function deviceAuth(req: IncomingMessage) {
     if (!req.headers.authorization?.startsWith('Bearer ')) throw new ApiError('AUTH_REQUIRED', 401)
     return store.authenticate(req.headers.authorization.slice(7))
   }
   function cookie(value: string, age: number): string { return `dsh_session=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${url.protocol === 'https:' ? '; Secure' : ''}` }
-  const profile = () => ({ account: store.account, profile: { displayName: store.account }, isAdmin: false })
   const server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, (req, res) => {
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -267,6 +347,7 @@ export function createRemoteServer(config: Config) {
     maxFramesPerSec: normalizeMaxFramesPerSec(config.maxFramesPerSec),
     logLevel: config.logLevel,
     logger: logger.child('gateway'),
+    multiAccount,
     turnEnabled: ice.turnUrls.length > 0,
     onAttentionSignal: attentionWebhook
       ? (hostId, hostName, digest) => attentionWebhook.notify(hostId, hostName, digest)
@@ -279,7 +360,7 @@ export function createRemoteServer(config: Config) {
     const attentionDigest = gateway.attentionDigest(d.descriptor.deviceId)
     return {
       ...d.descriptor,
-      membershipId: membershipId ?? `account:${hash(store.ownerOf(d)).slice(0, 16)}`,
+      membershipId: membershipId ?? `account:${hash(store.membershipOwner(store.ownerOf(d))).slice(0, 16)}`,
       online: gateway.peers.has(d.descriptor.deviceId),
       lastSeenAt: d.lastSeenAt,
       ...(attentionDigest !== undefined ? { attentionDigest } : {}),
@@ -378,10 +459,13 @@ export function createRemoteServer(config: Config) {
     }
     const membershipDeleteMatch = /^\/api\/v1\/device-memberships\/([^/]+)$/.exec(path)
     if (method === 'DELETE' && membershipDeleteMatch) {
-      const selfId = deviceAuth(req).descriptor.deviceId
+      const initial = deviceAuth(req)
+      const selfId = initial.descriptor.deviceId
+      const selfOwner = store.ownerOf(initial)
       await store.revokeMembership(selfId, membershipDeleteMatch[1]!, {
         authorize: () => {
-          if (deviceAuth(req).descriptor.deviceId !== selfId) throw new ApiError('AUTH_INVALID', 401)
+          const current = deviceAuth(req)
+          if (current.descriptor.deviceId !== selfId || store.ownerOf(current) !== selfOwner) throw new ApiError('AUTH_INVALID', 401)
         },
       })
       json(res, 200, { status: 'revoked' })
@@ -389,27 +473,43 @@ export function createRemoteServer(config: Config) {
     }
     if (method === 'POST' && path === '/api/v1/auth/login') {
       rate(`login:${client}`, 20)
-      const credentials = loginSchema.parse(await body(req))
-      if (!equal(credentials.email.trim(), store.account) || !equal(credentials.password, config.password)) throw new ApiError('AUTH_INVALID', 401)
-      for (const [key, expires] of sessions) if (expires <= Date.now()) sessions.delete(key)
+      const credentials = (multiAccount ? multiLoginSchema : loginSchema).parse(await body(req))
+      let sessionAccount: string
+      if (accountsByEmail) {
+        const entry = accountsByEmail.get(normalizeLoginEmail(credentials.email))
+        // Unknown accounts execute one scrypt derivation, matching a wrong-password
+        // attempt; both paths return the same AUTH_INVALID response.
+        const valid = await withScryptSlot(() => verifyAccountPassword(credentials.password, entry?.passwordHash))
+        if (!entry || !valid) throw new ApiError('AUTH_INVALID', 401)
+        sessionAccount = entry.id
+      } else {
+        if (!equal(credentials.email.trim(), legacyAccount) || !equal(credentials.password, legacyPassword)) throw new ApiError('AUTH_INVALID', 401)
+        sessionAccount = legacyAccount
+      }
+      const principal = accountPrincipal(sessionAccount)
+      if (!principal) throw new ApiError('INTERNAL_ERROR', 500)
+      for (const [key, session] of sessions) if (session.expiresAt <= Date.now()) sessions.delete(key)
       if (sessions.size >= 256) throw new ApiError('RATE_LIMITED', 429)
       const value = secret(), expiresAt = Date.now() + 8 * 3600_000
-      sessions.set(hash(value), expiresAt)
+      sessions.set(hash(value), { account: sessionAccount, expiresAt })
       res.setHeader('Set-Cookie', cookie(value, 8 * 3600))
-      json(res, 200, { ...profile(), token: value, expiresAt }); return
+      json(res, 200, { ...accountProfile(principal), token: value, expiresAt }); return
     }
-    if (method === 'GET' && path === '/api/v1/auth/me') { accountAuth(req); json(res, 200, profile()); return }
+    if (method === 'GET' && path === '/api/v1/auth/me') { json(res, 200, accountProfile(accountAuth(req))); return }
     if (method === 'POST' && path === '/api/v1/auth/logout') {
       sessions.delete(hash(token(req))); res.setHeader('Set-Cookie', cookie('', 0)); json(res, 200, { status: 'ok' }); return
     }
     if (method === 'GET' && path === '/api/v1/account/devices') {
-      accountAuth(req); json(res, 200, { items: store.listForAccount(store.account).map(d => descriptor(d)), serverUrl: url.origin, transport: 'webrtc' }); return
+      const principal = accountAuth(req)
+      json(res, 200, { items: store.listForAccount(principal.account).map(d => descriptor(d)), serverUrl: url.origin, transport: 'webrtc' }); return
     }
     const accountDeviceMatch = /^\/api\/v1\/account\/devices\/([^/]+)$/.exec(path)
     if (method === 'PATCH' && accountDeviceMatch) {
       const targetId = accountDeviceMatch[1]!
       const authorizePatch = () => {
-        if ((sessions.get(hash(token(req))) ?? 0) <= Date.now()) {
+        const principal = accountSession(req)
+        let target: ReturnType<Store['get']>
+        if (!principal) {
           const source = deviceAuth(req)
           if (source.descriptor.role !== 'client'
             || store.isPairingRestricted(source)
@@ -417,11 +517,12 @@ export function createRemoteServer(config: Config) {
             || !store.membershipFor(source.descriptor.deviceId, targetId)) {
             throw new ApiError('MEMBERSHIP_REQUIRED', 403)
           }
+          target = store.get(targetId)
+          if (store.ownerOf(source) !== store.ownerOf(target)) throw new ApiError('MEMBERSHIP_REQUIRED', 403)
         } else {
-          const target = store.get(targetId)
-          if (store.ownerOf(target) !== store.account) throw new ApiError('DEVICE_NOT_FOUND', 404)
+          target = ownedAccountDevice(targetId, principal)
         }
-        if (store.get(targetId).descriptor.role !== 'host') throw new ApiError('MEMBERSHIP_REQUIRED', 403)
+        if (target.descriptor.role !== 'host') throw new ApiError('MEMBERSHIP_REQUIRED', 403)
       }
       authorizePatch()
       const { name } = z.object({ name: z.string().trim().min(1)
@@ -432,8 +533,8 @@ export function createRemoteServer(config: Config) {
     if (method === 'DELETE' && accountDeviceMatch) {
       const targetId = accountDeviceMatch[1]!
       const authorizeDelete = () => {
-        accountAuth(req)
-        if (store.ownerOf(store.get(targetId)) !== store.account) throw new ApiError('DEVICE_NOT_FOUND', 404)
+        const principal = accountAuth(req)
+        ownedAccountDevice(targetId, principal)
       }
       authorizeDelete()
       await store.revoke(targetId, { authorize: authorizeDelete })
@@ -441,8 +542,14 @@ export function createRemoteServer(config: Config) {
     }
     if (method === 'POST' && (path === '/api/v1/devices/register' || path === '/api/v1/devices/register-owned-role')) {
       const isOwnedRole = path === '/api/v1/devices/register-owned-role'
-      if (isOwnedRole) deviceAuth(req)
-      else accountAuth(req)
+      let ownerAccount: string | undefined
+      if (isOwnedRole) {
+        const source = deviceAuth(req)
+        if (multiAccount) ownerAccount = store.ownerOf(source)
+      } else {
+        const principal = accountAuth(req)
+        if (multiAccount) ownerAccount = principal.account
+      }
       const { device } = (isOwnedRole ? registerOwnedRoleRequestSchema : deviceRegistrationRequestSchema).parse(await body(req))
       const authorizeRegister = () => {
         if (isOwnedRole) {
@@ -450,30 +557,47 @@ export function createRemoteServer(config: Config) {
           if (store.isPairingRestricted(source) || store.isInboundOnly(source) || store.accountKindOf(source) === 'device_only') {
             throw new ApiError('DEVICE_SCOPE_REQUIRED', 403)
           }
+          if (multiAccount && store.ownerOf(source) !== ownerAccount) throw new ApiError('AUTH_INVALID', 401)
           if (source.descriptor.deviceId === device.deviceId || source.descriptor.role === device.role || source.descriptor.identityKey === device.identityKey) {
             throw new ApiError('INVALID_MESSAGE', 409)
           }
         } else {
-          accountAuth(req)
+          const current = accountAuth(req)
+          if (multiAccount && current.account !== ownerAccount) throw new ApiError('ACCOUNT_AUTH_REQUIRED', 401)
         }
       }
       authorizeRegister()
-      json(res, 200, await store.register(device, { allowExisting: !isOwnedRole, authorize: authorizeRegister })); return
+      json(res, 200, await store.register(device, {
+        allowExisting: !isOwnedRole,
+        authorize: authorizeRegister,
+        ...(ownerAccount === undefined ? {} : { ownerAccount }),
+      })); return
     }
     if (method === 'POST' && path === '/api/v1/devices/reauthorize') {
-      accountAuth(req)
+      const principal = accountAuth(req)
       const { device } = deviceRegistrationRequestSchema.parse(await body(req))
-      json(res, 200, await store.reauthorize(device, () => accountAuth(req))); return
+      const authorizeReauthorize = () => {
+        const current = accountAuth(req)
+        if (multiAccount && current.account !== principal.account) throw new ApiError('ACCOUNT_AUTH_REQUIRED', 401)
+        if (multiAccount) store.getForAccount(device.deviceId, current.account)
+      }
+      const ownerAccount = multiAccount ? principal.account : undefined
+      json(res, 200, ownerAccount === undefined
+        ? await store.reauthorize(device, authorizeReauthorize)
+        : await store.reauthorize(device, authorizeReauthorize, ownerAccount)); return
     }
     if (method === 'POST' && path === '/api/v1/auth/refresh') {
       const data = deviceRefreshRequestSchema.parse(await body(req))
       json(res, 200, await store.refresh(data.deviceId, data.refreshToken)); return
     }
     if (method === 'DELETE' && path === '/api/v1/devices/self') {
-      const selfId = deviceAuth(req).descriptor.deviceId
+      const initial = deviceAuth(req)
+      const selfId = initial.descriptor.deviceId
+      const selfOwner = store.ownerOf(initial)
       await store.revoke(selfId, {
         authorize: () => {
-          if (deviceAuth(req).descriptor.deviceId !== selfId) throw new ApiError('AUTH_INVALID', 401)
+          const current = deviceAuth(req)
+          if (current.descriptor.deviceId !== selfId || store.ownerOf(current) !== selfOwner) throw new ApiError('AUTH_INVALID', 401)
         },
       })
       json(res, 200, { status: 'revoked' }); return
@@ -498,8 +622,8 @@ export function createRemoteServer(config: Config) {
     if (method === 'POST' && renameMatch) {
       const targetId = renameMatch[1]!
       const authorizeRename = () => {
-        accountAuth(req)
-        if (store.ownerOf(store.get(targetId)) !== store.account) throw new ApiError('DEVICE_NOT_FOUND', 404)
+        const principal = accountAuth(req)
+        ownedAccountDevice(targetId, principal)
       }
       authorizeRename()
       const { name } = z.object({ name: z.string().trim().min(1).max(80) }).parse(await body(req))
@@ -508,7 +632,15 @@ export function createRemoteServer(config: Config) {
     }
     const match = /^\/api\/v1\/devices\/([^/]+)(\/presence)?$/.exec(path)
     if (method === 'GET' && match) {
-      const source = deviceAuth(req), target = store.get(match[1]!)
+      const source = deviceAuth(req)
+      const targetId = match[1]!
+      if (multiAccount) {
+        // Any other owner, including accounts removed from configuration, must
+        // look like an unknown device so existence and online state stay hidden.
+        const rawTarget = store.getRaw(targetId)
+        if (!rawTarget || store.ownerOf(rawTarget) !== store.ownerOf(source)) throw new ApiError('DEVICE_NOT_FOUND', 404)
+      }
+      const target = store.get(targetId)
       const membership = store.membershipFor(source.descriptor.deviceId, target.descriptor.deviceId)
       if (!membership) throw new ApiError('MEMBERSHIP_REQUIRED', 403)
       const d = descriptor(target, membership.membershipId)

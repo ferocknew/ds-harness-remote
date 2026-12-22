@@ -6,7 +6,7 @@
 
 | 范围 | 本仓库 `apps/server` | 独立完整 Server |
 | --- | --- | --- |
-| 账号 | 环境变量配置的单账号 | 多账号及站点支持的授权方式 |
+| 账号 | 环境变量配置的单账号或 `DSH_SERVER_ACCOUNTS_FILE` 预置的多账号（设备按账号归属隔离） | 多账号及站点支持的授权方式 |
 | 持久化 | JSON 文件 | 由独立仓库维护 |
 | 设备 | 注册、自有角色、刷新、发现和撤销等已实现 API | 完整账号/设备管理与关系授权 |
 | 连接 | Control、Noise 握手转发、可配置 WebRTC signaling/TURN credential、加密 Relay | 同一协议及部署实际启用的可选扩展 |
@@ -14,7 +14,7 @@
 | Web | 登录和设备状态页 | Remote Web 会话 UI 与 Admin |
 | 可选配对/Relay 恢复 | 不声明未实现能力 | 按 capability 协商，不能由版本号推断 |
 
-最小 Server 的安装、环境变量、API 和 Docker 说明见 [README](../apps/server/README.zh.md)。未配置 STUN/TURN 时保持 Relay-only；它不是完整站点的替代实现。
+最小 Server 的安装、环境变量、API 和 Docker 说明见 [README](../apps/server/README.zh.md)，预置多账号的配置、迁移与回滚见[多账号方案](requirements/20261222/server_multi_account.md)。未配置 STUN/TURN 时保持 Relay-only；它不是完整站点的替代实现。
 
 ## 职责
 
@@ -24,6 +24,7 @@ Server 处理账号授权、设备 credential、membership、presence、连接�
 - REST、Control、Relay 与 signaling 均校验设备状态、角色、有效关系和连接归属。
 - 账号 token 与 device token 隔离；账号 token 只用于对应账号 API 和设备 bootstrap，不作为 Control 身份。
 - 普通同账号设备按协议派生 membership；扫码配对受限设备只取得显式批准的关系，不能恢复全账号自动授权。
+- 预置多账号的归属以账号 ID 固定。跨账号 REST 设备详情或 presence 与未知设备响应一致，跨账号 `connect.request` 与未知 Host 响应一致。
 - 首次公钥分发依赖 Server；既有 key pinning 与 Noise 不构成独立的首次身份验证，见[信任边界](end-to-end-encryption.md#2-设备身份与信任)。
 
 ## 互操作接口
@@ -62,4 +63,4 @@ TURN credential 仅向有权限且正在建立连接的双方签发；TURN secre
 - 设备/关系撤销更新持久状态并终止相关活动连接；不影响其他授权设备。
 - Admin 只管理账号、设备、连接和部署元数据，不获得会话解密能力。完整站点的 Admin 鉴权与路由在其所属仓库维护。
 - TLS 反向代理需支持 WebSocket upgrade；API/WS 先于 SPA fallback，未知 API 返回 JSON 错误。健康检查不暴露凭据或敏感配置。
-- 备份持久设备状态及本 Server 所需 secret；不要把 Host/Client 私钥复制到 Server。恢复、迁移和多实例部署遵循对应 runtime 的运维指南。
+- 备份持久设备状态及本 Server 所需 secret，多账号部署需分别保管账号文件、状态文件与配对存储密钥；不要把 Host/Client 私钥复制到 Server。恢复、迁移和多实例部署遵循对应 runtime 的运维指南。

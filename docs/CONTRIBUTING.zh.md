@@ -22,12 +22,12 @@
 | `packages/{protocol,crypto,p2p,webrtc,client-core}` 与 `packages/protocol/fixtures/` | 共享线协议 schema、Noise 加密、WebRTC 传输、客户端核心与一致性测试向量 |
 | `packages/app-core`、`apps/android`、`apps/ios` | Android 与 iOS 共用的 React Native / Expo 应用核心（`packages/app-core`）及双端原生壳工程 |
 | `apps/harmony` | HarmonyOS 原生客户端（ArkTS + ArkWeb WebRTC），独立于 pnpm workspace 构建 |
-| `apps/server` | 单账号最小自部署 Server（Noise/Control 盲转发、可选 WebRTC/TURN、密文 Relay 与 Docker/Compose） |
+| `apps/server` | 最小自部署 Server（单账号或预置多账号，Noise/Control 盲转发、可选 WebRTC/TURN、密文 Relay 与 Docker/Compose） |
 | `apps/browser` | Chrome/Edge MV3 启动器扩展 |
 
 ### 明确不在本仓库范围内
 
-- 本仓库**不包含**多账号 Server、Remote Web 会话 UI、Admin 前后端、数据库/迁移/队列以及 Kubernetes/Terraform 配置。[`docs/server.md`](server.md) 仅用于记录完整站点的协议与接口设计，不代表 `apps/server` 已实现其中全部能力。
+- 本仓库**不包含**完整多账号站点（账号自助注册与管理、Remote Web 会话 UI、Admin 前后端、数据库/迁移/队列以及 Kubernetes/Terraform 配置）。`apps/server` 的多账号由部署者通过账号文件预置（见[多账号方案](requirements/20261222/server_multi_account.md)）。[`docs/server.md`](server.md) 仅用于记录完整站点的协议与接口设计，不代表 `apps/server` 已实现其中全部能力。
 
 ## 环境要求与快速开始
 
@@ -50,7 +50,7 @@ pnpm --filter './packages/**' -r build
 
 - **Host 插件（`packages/plugin`）**：可执行 `pnpm --filter ./packages/plugin build`、`check`、`test`（按路径过滤可避免匹配到同名为 `ds-harness-remote` 的根 `package.json`）。详见 [`packages/plugin/README.md`](../packages/plugin/README.md) 与 [`docs/plugin-integration.md`](plugin-integration.md)。
 - **TUI 包（`packages/tui` 与 `packages/tui-plugin`）**：两者包名同为 `ds-harness-remote-tui`，使用 `pnpm --filter` 时**必须按路径过滤**（如 `pnpm --filter ./packages/tui-plugin check` / `test`）；`./packages/tui` 不含 `scripts`。详见 [`packages/tui/README.md`](../packages/tui/README.md)。
-- **自部署最小 Server（`apps/server`）**：独立验证前请先构建 `@ds-harness-remote/protocol`；切勿提交 `apps/server/data/` 或 `.env`。详见 [`apps/server/README.zh.md`](../apps/server/README.zh.md)（[English](../apps/server/README.md)）。
+- **自部署最小 Server（`apps/server`）**：独立验证前请先构建 `@ds-harness-remote/protocol`；切勿提交 `apps/server/data/`、`apps/server/accounts.json` 或 `.env`。详见 [`apps/server/README.zh.md`](../apps/server/README.zh.md)（[English](../apps/server/README.md)），预置多账号见[多账号方案](requirements/20261222/server_multi_account.md)。
 - **移动端（`packages/app-core`、`apps/android`、`apps/ios`）**：共享源码、离线渲染器脚本与单测均位于 `packages/app-core`（详见 [`packages/app-core/AGENTS.md`](../packages/app-core/AGENTS.md)）；修改共享包后请先重编 `./packages/**`。
   - **Android**：原生构建需 JDK 17 与 Android SDK。因依赖 `react-native-webrtc` 与原生模块，**不支持 Expo Go**，须使用 Development Build 或原生 APK。详见 [`apps/android/README.md`](../apps/android/README.md) 与 [`apps/android/AGENTS.md`](../apps/android/AGENTS.md)。
   - **iOS**：原生构建需 macOS 与 Xcode。`apps/ios/ios/` 原生工程**已提交入库**供 Xcode Cloud 构建，重生成必须运行 `pnpm --dir apps/ios run generate:ios`（内置 `--no-clean`），切勿直接运行裸 `expo prebuild --platform ios`（会删除 `ci_scripts/` 并重置团队与版本配置）。详见 [`apps/ios/AGENTS.md`](../apps/ios/AGENTS.md) 与 [`docs/ios-build-and-release.md`](ios-build-and-release.md)。
@@ -115,7 +115,7 @@ node scripts/verify-packed-webrtc.mjs
 - **必须随源码同步重编并提交（区分 CI 与本地校验基准）**：修改 `packages/plugin` 或其内联共享包（`packages/{protocol,crypto,p2p,webrtc,client-core}`）后，必须运行 `pnpm --filter './packages/**' -r build` 并通过 `node scripts/verify-dsh-plugin.mjs`。
   - **CI 干净工作区**：`git diff --exit-code -- packages/plugin/dist/index.js packages/plugin/dist/client.github.js` 对比工作区与已提交 `HEAD`，确保构建无漂移。
   - **本地提交前**：预期产物更新会改变工作区，先 `git add packages/plugin/dist/index.js packages/plugin/dist/client.github.js` 暂存（或随源码提交），再用 `git diff --cached --stat -- packages/plugin/dist/` 核对暂存区仅含预期更新；随后重跑构建（涉及打包配置、条件编译或内联/运行时依赖时跑 `NODE_ENV=production pnpm --filter ./packages/plugin build`）并用 `git diff --exit-code -- packages/plugin/dist/index.js packages/plugin/dist/client.github.js` 确认工作区相对暂存区无二次漂移。
-- **不要提交的忽略文件**：`packages/plugin/dist/client.js`（构建产物且会被 `verify-dsh-plugin.mjs` 校验，但已被 `.gitignore` 忽略）、`packages/app-core/src/generated/`、`apps/server/data/`、`.env`、`apps/harmony/build-profile.local.json5`、`*.hap`、`*.tgz`、`artifacts/` 与 `docs/screenshots/`。
+- **不要提交的忽略文件**：`packages/plugin/dist/client.js`（构建产物且会被 `verify-dsh-plugin.mjs` 校验，但已被 `.gitignore` 忽略）、`packages/app-core/src/generated/`、`apps/server/data/`、`apps/server/accounts.json`、`.env`、`apps/harmony/build-profile.local.json5`、`*.hap`、`*.tgz`、`artifacts/` 与 `docs/screenshots/`。
 - **清单与仓库契约**：根 `package.json`、`dsh-plugin.json`、子包边界及受跟踪产物规则统一由 [`scripts/check-repository-contracts.mjs`](../scripts/check-repository-contracts.mjs) 与 [`scripts/verify-dsh-plugin.mjs`](../scripts/verify-dsh-plugin.mjs) 校验。
 
 ## 测试规范与可选检查

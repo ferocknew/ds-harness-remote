@@ -22,6 +22,7 @@ artifacts/
 
 # Minimal self-hosted Server credentials and local state
 apps/server/data/
+apps/server/accounts.json
 
 # Node.js frameworks, caches and tooling
 .next/
